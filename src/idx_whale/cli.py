@@ -2,7 +2,7 @@
 idx-whale CLI
 
 Commands:
-  init          Create DB tables and seed watchlist from watchlist.yaml
+  init          Create DB tables
   ingest        Run all ingesters for today (or a specific date)
   backfill      Ingest broker + price data for the last N trading days
   report        Print the daily Markdown digest to stdout
@@ -21,7 +21,7 @@ from rich.console import Console
 from rich.logging import RichHandler
 from rich.table import Table
 
-from idx_whale.config import get_settings, get_watchlist
+from idx_whale.config import get_settings, fetch_all_ticker_codes
 
 app = typer.Typer(
     name="idx-whale",
@@ -58,12 +58,9 @@ def _trading_dates(since: date, until: date) -> list[date]:
 def init(
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Create DB tables and sync watchlist from watchlist.yaml."""
+    """Create DB tables."""
     _setup_logging(verbose)
     from idx_whale.db.session import check_connection, init_db
-    from idx_whale.db.models import Watchlist
-    from idx_whale.db.session import get_session
-    from sqlalchemy.dialects.postgresql import insert as pg_insert
 
     if not check_connection():
         err.print("[red]Cannot connect to database. Check DATABASE_URL in .env[/red]")
@@ -72,39 +69,13 @@ def init(
     init_db()
     console.print("[green]✓[/green] Tables created (or already exist)")
 
-    wl = get_watchlist()
-    with get_session() as session:
-        for tc in wl.tickers:
-            stmt = (
-                pg_insert(Watchlist)
-                .values(
-                    ticker=tc.ticker,
-                    name=tc.name,
-                    baseline_days=tc.baseline_days,
-                    min_streak=tc.min_streak,
-                    disclosure_source=tc.disclosure_source,
-                )
-                .on_conflict_do_update(
-                    index_elements=["ticker"],
-                    set_={
-                        "name": pg_insert(Watchlist).excluded.name,
-                        "baseline_days": pg_insert(Watchlist).excluded.baseline_days,
-                        "min_streak": pg_insert(Watchlist).excluded.min_streak,
-                        "disclosure_source": pg_insert(Watchlist).excluded.disclosure_source,
-                    },
-                )
-            )
-            session.execute(stmt)
-
-    console.print(f"[green]✓[/green] Synced {len(wl.tickers)} tickers to watchlist")
-
 
 # ── ingest ────────────────────────────────────────────────────────────────────
 
 @app.command()
 def ingest(
     trade_date: Optional[str] = typer.Option(None, "--date", "-d", help="YYYY-MM-DD (default: today)"),
-    ticker: Optional[str] = typer.Option(None, "--ticker", "-t", help="Single ticker (default: all watchlist)"),
+    ticker: Optional[str] = typer.Option(None, "--ticker", "-t", help="Single ticker (default: all IDX tickers)"),
     skip_disclosures: bool = typer.Option(False, "--skip-disclosures"),
     skip_broker: bool = typer.Option(False, "--skip-broker"),
     skip_price: bool = typer.Option(False, "--skip-price"),
@@ -112,38 +83,32 @@ def ingest(
 ) -> None:
     """Run ingesters for a single date (default: today)."""
     _setup_logging(verbose)
-    from idx_whale.config import TickerConfig
     from idx_whale.ingestion.disclosures import DisclosureIngester
     from idx_whale.ingestion.broker_summary import BrokerSummaryIngester
-    from idx_whale.price.fetcher import ingest_price
-    from idx_whale.signals.broker_scoring import score_ticker
+    from idx_whale.ingestion.stock_summary import StockSummaryIngester
 
     run_date = date.fromisoformat(trade_date) if trade_date else date.today()
-    wl = get_watchlist()
-    tickers = [t for t in wl.tickers if t.ticker == ticker] if ticker else wl.tickers
+    tickers = [ticker.upper()] if ticker else fetch_all_ticker_codes()
 
-    for tc in tickers:
-        console.print(f"[bold]{tc.ticker}[/bold]")
-
-        if not skip_disclosures:
-            ing = DisclosureIngester(tc)
-            results = ing.ingest(tc.ticker, [run_date])
-            for r in results:
+    # 1) Disclosures — per-ticker.
+    if not skip_disclosures:
+        ing = DisclosureIngester()
+        for t in tickers:
+            console.print(f"[bold]{t}[/bold]")
+            for r in ing.ingest(t, [run_date]):
                 _print_result(r)
 
-        if not skip_broker:
-            ing = BrokerSummaryIngester(tc)
-            results = ing.ingest(tc.ticker, [run_date])
-            for r in results:
-                _print_result(r)
+    # 2) Stock summary — ONE fetch covers price + foreign flow for all tickers.
+    console.print("[bold]stock summary (price + foreign flow)[/bold]")
+    if not skip_price:
+        ss = StockSummaryIngester()
+        _print_result(ss.ingest_date(run_date))
 
-        if not skip_price:
-            ok = ingest_price(tc.ticker, run_date)
-            console.print(f"  price: {'ok' if ok else 'no data'}")
-
-        if not skip_broker:
-            n = score_ticker(tc.ticker, run_date, tc.baseline_days, tc.min_streak)
-            console.print(f"  signals computed: {n}")
+    # 3) Broker summary — ONE fetch for market-wide breadth.
+    console.print("[bold]market broker breadth[/bold]")
+    if not skip_broker:
+        bs = BrokerSummaryIngester()
+        _print_result(bs.ingest_date(run_date))
 
 
 # ── backfill ──────────────────────────────────────────────────────────────────
@@ -151,15 +116,14 @@ def ingest(
 @app.command()
 def backfill(
     days: int = typer.Option(None, "--days", "-n", help="Trading days to backfill (default: BACKFILL_DAYS from .env)"),
-    ticker: Optional[str] = typer.Option(None, "--ticker", "-t"),
     skip_price: bool = typer.Option(False, "--skip-price"),
+    skip_broker: bool = typer.Option(False, "--skip-broker"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Backfill broker + price data for the last N trading days."""
+    """Backfill price, foreign flow, and market breadth for the last N trading days."""
     _setup_logging(verbose)
     from idx_whale.ingestion.broker_summary import BrokerSummaryIngester
-    from idx_whale.price.fetcher import ingest_price
-    from idx_whale.signals.broker_scoring import score_ticker
+    from idx_whale.ingestion.stock_summary import StockSummaryIngester
 
     settings = get_settings()
     n_days = days or settings.backfill_days
@@ -167,31 +131,17 @@ def backfill(
     dates = _trading_dates(today - timedelta(days=n_days * 2), today - timedelta(days=1))
     dates = dates[-n_days:]  # keep exactly n_days most recent trading days
 
-    wl = get_watchlist()
-    tickers = [t for t in wl.tickers if t.ticker == ticker] if ticker else wl.tickers
+    console.print(f"Backfilling {n_days} trading days (all IDX tickers)")
 
-    console.print(f"Backfilling {n_days} trading days for {len(tickers)} tickers")
+    stock_ing = StockSummaryIngester()
+    broker_ing = BrokerSummaryIngester()
 
-    for tc in tickers:
-        console.print(f"\n[bold]{tc.ticker}[/bold]")
-        ing = BrokerSummaryIngester(tc)
-        results = ing.ingest(tc.ticker, dates)
-        ok = sum(1 for r in results if r.status == "ok")
-        skipped = sum(r.skipped for r in results)
-        console.print(f"  broker: {ok} dates ingested, {skipped} already loaded")
-
+    for d in dates:
+        console.print(f"\n[bold]{d.isoformat()}[/bold]")
         if not skip_price:
-            price_ok = 0
-            for d in dates:
-                if ingest_price(tc.ticker, d):
-                    price_ok += 1
-            console.print(f"  price: {price_ok}/{len(dates)} dates")
-
-        # score all loaded dates
-        signals_total = 0
-        for d in dates:
-            signals_total += score_ticker(tc.ticker, d, tc.baseline_days, tc.min_streak)
-        console.print(f"  signals computed: {signals_total} rows")
+            _print_result(stock_ing.ingest_date(d))
+        if not skip_broker:
+            _print_result(broker_ing.ingest_date(d))
 
 
 # ── report ────────────────────────────────────────────────────────────────────
@@ -225,7 +175,6 @@ def status(
     from idx_whale.db.models import IngestionRun
     from idx_whale.db.session import get_session
     from sqlalchemy import select
-    from datetime import datetime, timezone
 
     since = date.today() - timedelta(days=days)
     with get_session() as session:
@@ -262,7 +211,24 @@ def status(
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
+def _honest(result) -> None:
+    """Downgrade an 'ok' run that produced nothing and wasn't a deliberate skip.
+
+    The original ingest path reported green '✓ ... 0 upserted' when an endpoint
+    silently returned no data — masking real failures. A genuine success must
+    write ≥1 row; an empty-but-skipped run keeps 'ok'.
+    """
+    if (
+        result.status == "ok"
+        and (result.records_upserted or 0) == 0
+        and (result.skipped or 0) == 0
+    ):
+        result.status = "partial"
+        result.error_message = result.error_message or "0 rows upserted"
+
+
 def _print_result(result) -> None:
+    _honest(result)
     icon = "✓" if result.status == "ok" else ("~" if result.status == "partial" else "✗")
     style = "green" if result.status == "ok" else ("yellow" if result.status == "partial" else "red")
     msg = f"  [{style}]{icon}[/{style}] {result.source_type}: {result.records_upserted} upserted"

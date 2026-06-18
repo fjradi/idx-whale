@@ -12,49 +12,54 @@ from typing import Optional
 
 from sqlalchemy import select, func
 
-from idx_whale.db.models import BrokerSignal, DisclosureEvent, TickerDailyFlow
+from idx_whale.db.models import (
+    DisclosureEvent,
+    ForeignFlowDaily,
+    MarketBrokerDaily,
+)
 from idx_whale.db.session import get_session
 
 
-def _most_recent_signal_date() -> Optional[date]:
+def _most_recent_trade_date() -> Optional[date]:
     with get_session() as session:
         row = session.execute(
-            select(func.max(BrokerSignal.trade_date))
+            select(func.max(ForeignFlowDaily.trade_date))
         ).fetchone()
     return row[0] if row else None
 
 
-def _fetch_broker_signals(trade_date: date) -> list[dict]:
+def _fetch_foreign_flow(trade_date: date) -> list[dict]:
     with get_session() as session:
         rows = session.execute(
             select(
-                BrokerSignal.ticker,
-                BrokerSignal.broker_code,
-                BrokerSignal.net_position,
-                BrokerSignal.z_score,
-                BrokerSignal.streak_length,
-                BrokerSignal.signal_type,
+                ForeignFlowDaily.ticker,
+                ForeignFlowDaily.foreign_buy,
+                ForeignFlowDaily.foreign_sell,
+                ForeignFlowDaily.nbsa,
             )
-            .where(BrokerSignal.trade_date == trade_date)
-            .where(BrokerSignal.signal_type.isnot(None))
-            .order_by(BrokerSignal.ticker, BrokerSignal.z_score.desc().nullslast())
+            .where(ForeignFlowDaily.trade_date == trade_date)
+            .order_by(ForeignFlowDaily.ticker)
         ).fetchall()
     return [r._asdict() for r in rows]
 
 
-def _fetch_ticker_flows(trade_date: date) -> dict[str, dict]:
+def _fetch_market_breadth(trade_date: date, limit: int = 10) -> list[dict]:
+    """Top-N market-wide brokers by traded value (breadth / context only)."""
     with get_session() as session:
         rows = session.execute(
             select(
-                TickerDailyFlow.ticker,
-                TickerDailyFlow.nbsa,
-                TickerDailyFlow.top5_concentration,
-                TickerDailyFlow.total_buy_value,
-                TickerDailyFlow.total_sell_value,
+                MarketBrokerDaily.broker_code,
+                MarketBrokerDaily.firm_name,
+                MarketBrokerDaily.volume,
+                MarketBrokerDaily.value,
+                MarketBrokerDaily.frequency,
             )
-            .where(TickerDailyFlow.trade_date == trade_date)
+            .where(MarketBrokerDaily.trade_date == trade_date)
+            .order_by(MarketBrokerDaily.value.desc().nullslast())
+            .limit(limit)
         ).fetchall()
-    return {r.ticker: r._asdict() for r in rows}
+    return [r._asdict() for r in rows]
+
 
 
 def _fetch_disclosures(since: date) -> list[dict]:
@@ -115,50 +120,74 @@ def _fmt_shares(value) -> str:
         return "—"
 
 
+def _fmt_shares_signed(value) -> str:
+    """Signed, compact share count for NBSA (e.g. +58.3M, −9.5M)."""
+    if value is None:
+        return "—"
+    try:
+        v = float(value)
+        sign = "+" if v >= 0 else "−"
+        a = abs(v)
+        if a >= 1e9:
+            return f"{sign}{a / 1e9:.2f}B"
+        if a >= 1e6:
+            return f"{sign}{a / 1e6:.1f}M"
+        if a >= 1e3:
+            return f"{sign}{a / 1e3:.1f}K"
+        return f"{sign}{a:,.0f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
 def build_digest(report_date: Optional[date] = None) -> str:
     if report_date is None:
-        report_date = _most_recent_signal_date() or date.today()
+        report_date = _most_recent_trade_date() or date.today()
 
     disclosure_since = report_date - timedelta(days=7)
 
-    signals = _fetch_broker_signals(report_date)
-    flows = _fetch_ticker_flows(report_date)
+    foreign_flow = _fetch_foreign_flow(report_date)
+    breadth = _fetch_market_breadth(report_date)
     disclosures = _fetch_disclosures(disclosure_since)
 
     lines: list[str] = []
     lines.append(f"# IDX Whale Digest — {report_date.isoformat()}")
     lines.append("")
 
-    # ── Broker signals ──────────────────────────────────────────────────────
-    lines.append("## Broker Accumulation / Distribution Signals")
+    # ── Foreign flow (raw ingestion) ────────────────────────────────────────
+    lines.append("## Foreign Flow (NBSA)")
+    lines.append("_Per-ticker net buy/sell by foreign investors (raw ingestion data)._")
     lines.append("")
 
-    if not signals:
-        lines.append("_No signals for this date._")
+    if not foreign_flow:
+        lines.append("_No foreign-flow data for this date._")
     else:
-        # group by ticker
-        by_ticker: dict[str, list[dict]] = {}
-        for s in signals:
-            by_ticker.setdefault(s["ticker"], []).append(s)
+        lines.append("| Ticker | Foreign Buy | Foreign Sell | NBSA |")
+        lines.append("|--------|-------------|--------------|------|")
+        for f in foreign_flow:
+            lines.append(
+                f"| {f['ticker']} | {_fmt_shares(f['foreign_buy'])} "
+                f"| {_fmt_shares(f['foreign_sell'])} | {_fmt_shares_signed(f['nbsa'])} |"
+            )
+        lines.append("")
 
-        for ticker, rows in by_ticker.items():
-            flow = flows.get(ticker, {})
-            nbsa = _fmt_idr(flow.get("nbsa"))
-            c5 = f"{float(flow.get('top5_concentration') or 0)*100:.1f}%" if flow.get("top5_concentration") else "—"
-            lines.append(f"### {ticker}")
-            lines.append(f"- **NBSA (foreign net):** {nbsa}")
-            lines.append(f"- **Top-5 broker concentration:** {c5}")
-            lines.append("")
-            lines.append("| Broker | Signal | Net Position | Z-Score | Streak |")
-            lines.append("|--------|--------|-------------|---------|--------|")
-            for r in rows:
-                signal_label = "🟢 Accumulation" if r["signal_type"] == "accumulation" else "🔴 Distribution"
-                z = f"{float(r['z_score']):.2f}" if r["z_score"] is not None else "—"
-                lines.append(
-                    f"| {r['broker_code']} | {signal_label} | {_fmt_idr(r['net_position'])} "
-                    f"| {z} | {r['streak_length']}d |"
-                )
-            lines.append("")
+    # ── Market broker breadth (context) ────────────────────────────────────
+    lines.append("## Market Broker Breadth")
+    lines.append("_Market-wide per-broker totals (no per-ticker split). "
+                 "Context only — shows which firms were most active overall._")
+    lines.append("")
+
+    if not breadth:
+        lines.append("_No market broker data for this date._")
+    else:
+        lines.append("| Broker | Firm | Value | Volume | Trades |")
+        lines.append("|--------|------|-------|--------|--------|")
+        for b in breadth:
+            lines.append(
+                f"| {b['broker_code']} | {b['firm_name'] or '—'} "
+                f"| {_fmt_idr(b['value'])} | {_fmt_shares(b['volume'])} "
+                f"| {int(b['frequency']) if b['frequency'] is not None else '—'} |"
+            )
+        lines.append("")
 
     # ── Disclosures ─────────────────────────────────────────────────────────
     lines.append("## Insider / Substantial Shareholder Disclosures")
@@ -186,6 +215,6 @@ def build_digest(report_date: Optional[date] = None) -> str:
             lines.append("")
 
     lines.append("---")
-    lines.append("_Generated by idx-whale. Broker signals are statistical, not advisory. "
+    lines.append("_Generated by idx-whale. Foreign-flow signals are statistical, not advisory. "
                  "Disclosure fields extracted by rule-based parser — verify against source PDF._")
     return "\n".join(lines)

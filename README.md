@@ -1,12 +1,22 @@
 # idx-whale
 
 Automated **bandarmology** — tracks whale / large-player activity on the Indonesia
-Stock Exchange (IDX) by ingesting two public signal sources daily:
+Stock Exchange (IDX) by ingesting public signal sources daily:
 
-1. **Disclosure events** — insider / substantial shareholder ownership changes
+1. **Foreign flow (NBSA)** — per-ticker net buy/sell by foreign investors,
+   scored with z-scores and streak detection. This is the primary per-ticker
+   whale signal (the realistic one available from public IDX data).
+2. **Disclosure events** — insider / substantial shareholder ownership changes
    (IDX Form E013, parsed from PDFs via rule-based extraction)
-2. **Broker accumulation/distribution** — per-broker net flow z-scores and streak
-   detection from IDX's daily broker summary data
+3. **Market broker breadth** — market-wide per-broker trading totals, as a
+   context layer (which firms were most active overall).
+
+> **Why foreign flow, not per-broker?** Per-ticker per-broker buy/sell is not
+> available from IDX's public API — `GetBrokerSummary` is market-wide with no
+> buy/sell split and no per-ticker breakdown (that data lives behind paid IDX
+> Data Services). Per-ticker **foreign** net flow, however, is published daily
+> in `GetStockSummary` and is the strongest free proxy for large-player
+> positioning. See `src/idx_whale/ingestion/broker_summary.py` for details.
 
 Output is a Markdown digest, designed to be piped into a Telegram bot or
 forwarded elsewhere without modification.
@@ -118,16 +128,20 @@ idx-whale ingest
 This runs for all active tickers in the watchlist:
 1. Fetches new disclosure PDFs from IDX (or issuer pages), deduplicates by SHA-256,
    extracts fields with pdfplumber, upserts to `disclosure_events`.
-2. Fetches broker summary from IDX, upserts to `broker_daily`.
-3. Fetches OHLCV price (IDX → yfinance fallback), upserts to `price_daily`.
-4. Computes z-scores, streaks, and ticker-level flow aggregates.
+2. Fetches `GetStockSummary` **once** (one call returns all listed stocks) and
+   upserts OHLCV to `price_daily` and foreign buy/sell to `foreign_flow_daily`
+   for every watched ticker. This is also the primary price source.
+3. Fetches `GetBrokerSummary` **once** for market-wide broker breadth,
+   upserts to `market_broker_daily`.
+4. Computes per-ticker NBSA z-scores and streaks into `foreign_flow_signals`.
 
 **Options:**
 ```bash
 idx-whale ingest --date 2024-01-15          # specific date
-idx-whale ingest --ticker BBCA              # single ticker
-idx-whale ingest --skip-disclosures         # broker + price only
-idx-whale ingest --skip-broker              # disclosures only
+idx-whale ingest --ticker BBCA              # single ticker (disclosures + scoring scoped)
+idx-whale ingest --skip-disclosures         # price + flow + breadth only
+idx-whale ingest --skip-broker              # skip market breadth fetch
+idx-whale ingest --skip-price               # disclosures + breadth only
 ```
 
 ### Backfill (first run)

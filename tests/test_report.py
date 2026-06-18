@@ -6,12 +6,11 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
-import pytest
-
 from idx_whale.report.digest import (
     _fmt_idr,
     _fmt_pct,
     _fmt_shares,
+    _fmt_shares_signed,
     build_digest,
 )
 
@@ -42,68 +41,84 @@ class TestFormatHelpers:
         assert _fmt_pct(None) == "—"
 
     def test_fmt_shares_formats_with_commas(self):
-        result = _fmt_shares(1_234_567)
-        assert "1,234,567" in result
+        assert "1,234,567" in _fmt_shares(1_234_567)
 
     def test_fmt_shares_none(self):
         assert _fmt_shares(None) == "—"
+
+    def test_fmt_shares_signed_positive_millions(self):
+        assert "M" in _fmt_shares_signed(58_300_000)
+        assert "+" in _fmt_shares_signed(58_300_000)
+
+    def test_fmt_shares_signed_negative(self):
+        out = _fmt_shares_signed(-9_500_000)
+        assert "−" in out and "M" in out
+
+    def test_fmt_shares_signed_none(self):
+        assert _fmt_shares_signed(None) == "—"
 
 
 class TestBuildDigest:
     def _empty_db_patches(self):
         return [
-            patch("idx_whale.report.digest._fetch_broker_signals", return_value=[]),
-            patch("idx_whale.report.digest._fetch_ticker_flows", return_value={}),
+            patch("idx_whale.report.digest._fetch_foreign_flow", return_value=[]),
+            patch("idx_whale.report.digest._fetch_market_breadth", return_value=[]),
             patch("idx_whale.report.digest._fetch_disclosures", return_value=[]),
         ]
 
     def test_returns_string(self):
-        patches = self._empty_db_patches()
-        with patches[0], patches[1], patches[2]:
+        with self._empty_db_patches()[0], self._empty_db_patches()[1], \
+             self._empty_db_patches()[2]:
             md = build_digest(date(2024, 1, 15))
         assert isinstance(md, str)
 
     def test_contains_date_header(self):
-        patches = self._empty_db_patches()
-        with patches[0], patches[1], patches[2]:
+        with self._empty_db_patches()[0], self._empty_db_patches()[1], \
+             self._empty_db_patches()[2]:
             md = build_digest(date(2024, 1, 15))
         assert "2024-01-15" in md
 
-    def test_empty_state_shows_no_signals_message(self):
-        patches = self._empty_db_patches()
-        with patches[0], patches[1], patches[2]:
+    def test_empty_state_shows_no_foreign_data_message(self):
+        with self._empty_db_patches()[0], self._empty_db_patches()[1], \
+             self._empty_db_patches()[2]:
             md = build_digest(date(2024, 1, 15))
-        assert "No signals" in md
+        assert "No foreign-flow data" in md
 
-    def test_broker_signal_rendered(self):
-        signals = [{
+    def test_foreign_flow_rendered(self):
+        flows = [{
             "ticker": "BBCA",
-            "broker_code": "BK",
-            "net_position": Decimal("364000000"),
-            "z_score": Decimal("2.87"),
-            "streak_length": 4,
-            "signal_type": "accumulation",
+            "foreign_buy": 10_000_000,
+            "foreign_sell": 3_000_000,
+            "nbsa": 7_000_000,
         }]
-        flows = {"BBCA": {
-            "ticker": "BBCA",
-            "nbsa": Decimal("200000000"),
-            "top5_concentration": Decimal("0.72"),
-            "total_buy_value": Decimal("600000000"),
-            "total_sell_value": Decimal("236000000"),
-        }}
-
         with (
-            patch("idx_whale.report.digest._fetch_broker_signals", return_value=signals),
-            patch("idx_whale.report.digest._fetch_ticker_flows", return_value=flows),
+            patch("idx_whale.report.digest._fetch_foreign_flow", return_value=flows),
+            patch("idx_whale.report.digest._fetch_market_breadth", return_value=[]),
             patch("idx_whale.report.digest._fetch_disclosures", return_value=[]),
         ):
             md = build_digest(date(2024, 1, 15))
 
         assert "BBCA" in md
+        assert "7,000,000" in md or "+7.0M" in md
+
+    def test_market_breadth_rendered(self):
+        breadth = [{
+            "broker_code": "BK",
+            "firm_name": "CITI Securitas Indonesia",
+            "volume": 5_480_200,
+            "value": Decimal("1057721200"),
+            "frequency": 212,
+        }]
+        with (
+            patch("idx_whale.report.digest._fetch_foreign_flow", return_value=[]),
+            patch("idx_whale.report.digest._fetch_market_breadth", return_value=breadth),
+            patch("idx_whale.report.digest._fetch_disclosures", return_value=[]),
+        ):
+            md = build_digest(date(2024, 1, 15))
+
+        assert "Market Broker Breadth" in md
         assert "BK" in md
-        assert "Accumulation" in md
-        assert "2.87" in md
-        assert "4d" in md
+        assert "CITI Securitas Indonesia" in md
 
     def test_disclosure_rendered_with_source_link(self):
         disclosures = [{
@@ -122,8 +137,8 @@ class TestBuildDigest:
         }]
 
         with (
-            patch("idx_whale.report.digest._fetch_broker_signals", return_value=[]),
-            patch("idx_whale.report.digest._fetch_ticker_flows", return_value={}),
+            patch("idx_whale.report.digest._fetch_foreign_flow", return_value=[]),
+            patch("idx_whale.report.digest._fetch_market_breadth", return_value=[]),
             patch("idx_whale.report.digest._fetch_disclosures", return_value=disclosures),
         ):
             md = build_digest(date(2024, 1, 15))
@@ -150,22 +165,22 @@ class TestBuildDigest:
         }]
 
         with (
-            patch("idx_whale.report.digest._fetch_broker_signals", return_value=[]),
-            patch("idx_whale.report.digest._fetch_ticker_flows", return_value={}),
+            patch("idx_whale.report.digest._fetch_foreign_flow", return_value=[]),
+            patch("idx_whale.report.digest._fetch_market_breadth", return_value=[]),
             patch("idx_whale.report.digest._fetch_disclosures", return_value=disclosures),
         ):
             md = build_digest(date(2024, 1, 15))
 
         assert "ai_extracted" in md
 
-    def test_uses_most_recent_signal_date_when_none_given(self):
+    def test_uses_most_recent_trade_date_when_none_given(self):
         with (
-            patch("idx_whale.report.digest._most_recent_signal_date", return_value=date(2024, 1, 10)),
-            patch("idx_whale.report.digest._fetch_broker_signals", return_value=[]) as mock_signals,
-            patch("idx_whale.report.digest._fetch_ticker_flows", return_value={}),
+            patch("idx_whale.report.digest._most_recent_trade_date", return_value=date(2024, 1, 10)),
+            patch("idx_whale.report.digest._fetch_foreign_flow", return_value=[]) as mock_flow,
+            patch("idx_whale.report.digest._fetch_market_breadth", return_value=[]),
             patch("idx_whale.report.digest._fetch_disclosures", return_value=[]),
         ):
             build_digest(None)
 
-        called_date = mock_signals.call_args[0][0]
+        called_date = mock_flow.call_args[0][0]
         assert called_date == date(2024, 1, 10)

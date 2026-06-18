@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-import os
-from dataclasses import dataclass, field
+import logging
 from pathlib import Path
 from typing import Any
 
-import yaml
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+log = logging.getLogger(__name__)
+
+_IDX_COMPANY_LIST_URL = (
+    "https://www.idx.co.id/primary/ListedCompany/GetCompanyProfiles"
+)
 
 
 class Settings(BaseSettings):
@@ -24,57 +28,8 @@ class Settings(BaseSettings):
         return Path(v).expanduser()
 
 
-@dataclass
-class TickerConfig:
-    ticker: str
-    name: str
-    baseline_days: int
-    min_streak: int
-    disclosure_source: str  # 'idx_central' or a URL
-
-
-@dataclass
-class WatchlistConfig:
-    defaults: dict[str, Any]
-    tickers: list[TickerConfig]
-
-    def get(self, ticker: str) -> TickerConfig | None:
-        for t in self.tickers:
-            if t.ticker == ticker:
-                return t
-        return None
-
-    @property
-    def active_tickers(self) -> list[TickerConfig]:
-        return self.tickers
-
-
-def load_watchlist(path: str | Path = "watchlist.yaml") -> WatchlistConfig:
-    with open(path) as fh:
-        raw = yaml.safe_load(fh)
-
-    defaults = raw.get("defaults", {})
-    default_baseline = defaults.get("baseline_days", 20)
-    default_streak = defaults.get("min_streak", 3)
-    default_source = defaults.get("disclosure_source", "idx_central")
-
-    tickers = []
-    for entry in raw.get("tickers", []):
-        tickers.append(
-            TickerConfig(
-                ticker=entry["ticker"],
-                name=entry["name"],
-                baseline_days=entry.get("baseline_days", default_baseline),
-                min_streak=entry.get("min_streak", default_streak),
-                disclosure_source=entry.get("disclosure_source", default_source),
-            )
-        )
-
-    return WatchlistConfig(defaults=defaults, tickers=tickers)
-
-
 _settings: Settings | None = None
-_watchlist: WatchlistConfig | None = None
+_ticker_codes: list[str] | None = None
 
 
 def get_settings() -> Settings:
@@ -85,8 +40,28 @@ def get_settings() -> Settings:
     return _settings
 
 
-def get_watchlist() -> WatchlistConfig:
-    global _watchlist
-    if _watchlist is None:
-        _watchlist = load_watchlist()
-    return _watchlist
+def fetch_all_ticker_codes() -> list[str]:
+    """Return all IDX-listed ticker codes, cached for the process lifetime."""
+    from idx_whale.utils.http import polite_get
+
+    global _ticker_codes
+    if _ticker_codes is not None:
+        return _ticker_codes
+
+    params = {"start": 0, "length": 9999, "keyword": "", "sortName": "", "sortOrder": ""}
+    resp = polite_get(_IDX_COMPANY_LIST_URL, params=params)
+    data = resp.json()
+
+    rows: list[dict[str, Any]] = data.get("data", []) or data.get("Data", []) or []
+    codes = []
+    for row in rows:
+        code = (row.get("KodeEmiten") or row.get("StockCode") or "").strip().upper()
+        if code:
+            codes.append(code)
+
+    if not codes:
+        log.warning("fetch_all_ticker_codes: IDX returned 0 tickers — check endpoint")
+
+    _ticker_codes = codes
+    log.info("Loaded %d tickers from IDX", len(codes))
+    return _ticker_codes

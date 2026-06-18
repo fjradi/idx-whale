@@ -1,9 +1,5 @@
 """
-Disclosure ingester — polls IDX Keterbukaan Informasi and issuer pages.
-
-Two modes controlled by TickerConfig.disclosure_source:
-  'idx_central'  →  IDX's own announcement search API
-  <URL>          →  Issuer's own disclosure page (best-effort HTML scrape)
+Disclosure ingester — polls IDX Keterbukaan Informasi for all listed tickers.
 
 For each new PDF (deduped by source_url + SHA-256):
   1. Download PDF
@@ -24,7 +20,7 @@ from urllib.parse import urljoin, urlparse
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from idx_whale.config import TickerConfig, get_settings
+from idx_whale.config import get_settings
 from idx_whale.db.models import DisclosureEvent, IngestionRun
 from idx_whale.db.session import get_session
 from idx_whale.extraction.pdf_parser import parse_e013
@@ -186,9 +182,6 @@ def _log_run(session, result: IngestionResult) -> None:
 class DisclosureIngester(BaseIngester):
     source_type = "disclosure"
 
-    def __init__(self, ticker_cfg: TickerConfig) -> None:
-        self._cfg = ticker_cfg
-
     def ingest(self, ticker: str, dates: list[date]) -> list[IngestionResult]:
         """
         dates is ignored for disclosures (we always fetch the latest N announcements
@@ -234,10 +227,7 @@ class DisclosureIngester(BaseIngester):
     # ── private ──────────────────────────────────────────────────────────────
 
     def _collect_pdf_candidates(self, ticker: str) -> list[tuple[str, datetime | None]]:
-        source = self._cfg.disclosure_source
-        if source == "idx_central":
-            return self._from_idx_central(ticker)
-        return self._from_issuer_page(source)
+        return self._from_idx_central(ticker)
 
     def _from_idx_central(self, ticker: str) -> list[tuple[str, datetime | None]]:
         rows = _fetch_idx_announcements(ticker)
@@ -250,9 +240,6 @@ class DisclosureIngester(BaseIngester):
                 filed_at = _parse_idx_filed_at(row)
                 candidates.append((pdf_url, filed_at))
         return candidates
-
-    def _from_issuer_page(self, base_url: str) -> list[tuple[str, datetime | None]]:
-        return _scrape_issuer_pdf_links(base_url)
 
     def _process_pdf(self, ticker: str, pdf_url: str, filed_at: datetime | None) -> bool:
         """Download, deduplicate, parse, and store one PDF. Returns True if newly inserted."""

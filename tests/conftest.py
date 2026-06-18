@@ -118,7 +118,9 @@ def e013_text() -> str:
     return E013_TEXT
 
 
-# ── broker summary API fixture ────────────────────────────────────────────────
+# ── broker summary API fixture (market-wide, real IDX schema) ─────────────────
+# GetBrokerSummary returns one row per broker aggregated across the whole
+# market: IDFirm/FirmName/Volume/Value/Frequency. No stock code, no buy/sell.
 
 BROKER_SUMMARY_JSON = {
     "draw": 1,
@@ -126,34 +128,34 @@ BROKER_SUMMARY_JSON = {
     "recordsFiltered": 3,
     "data": [
         {
-            "No": "1",
-            "StockCode": "BBCA",
-            "BrokerBuy": "BK",
-            "BuyVolume": "50000",
-            "BuyValue": "455000000",
-            "BrokerSell": "BK",
-            "SellVolume": "10000",
-            "SellValue": "91000000",
+            "No": 1,
+            "IDBrokerSummary": 957465,
+            "Date": "2024-01-15T00:00:00",
+            "IDFirm": "BK",
+            "FirmName": "CITI Securitas Indonesia",
+            "Volume": 5480200.0,
+            "Value": 1057721200.0,
+            "Frequency": 212.0,
         },
         {
-            "No": "2",
-            "StockCode": "BBCA",
-            "BrokerBuy": "YP",
-            "BuyVolume": "20000",
-            "BuyValue": "182000000",
-            "BrokerSell": "YP",
-            "SellVolume": "30000",
-            "SellValue": "273000000",
+            "No": 2,
+            "IDBrokerSummary": 957466,
+            "Date": "2024-01-15T00:00:00",
+            "IDFirm": "YP",
+            "FirmName": "BNP Paribas Securities Indonesia",
+            "Volume": 2200000.0,
+            "Value": 487000000.0,
+            "Frequency": 95.0,
         },
         {
-            "No": "3",
-            "StockCode": "BBCA",
-            "BrokerBuy": "CC",
-            "BuyVolume": "5000",
-            "BuyValue": "45500000",
-            "BrokerSell": "AK",
-            "SellVolume": "8000",
-            "SellValue": "72800000",
+            "No": 3,
+            "IDBrokerSummary": 957467,
+            "Date": "2024-01-15T00:00:00",
+            "IDFirm": "AD",
+            "FirmName": "Sukadana Prima Sekuritas",
+            "Volume": 1100000.0,
+            "Value": 221000000.0,
+            "Frequency": 40.0,
         },
     ],
 }
@@ -162,6 +164,71 @@ BROKER_SUMMARY_JSON = {
 @pytest.fixture()
 def broker_summary_json() -> dict:
     return BROKER_SUMMARY_JSON
+
+
+# ── stock summary API fixture (real GetStockSummary schema) ───────────────────
+# One call returns all listed stocks; each row carries OHLCV + ForeignBuy/Sell.
+
+STOCK_SUMMARY_JSON = {
+    "draw": 1,
+    "recordsTotal": 3,
+    "recordsFiltered": 3,
+    "data": [
+        {
+            "No": 1,
+            "IDStockSummary": 4033591,
+            "Date": "2024-01-15T00:00:00",
+            "StockCode": "BBCA",
+            "StockName": "Bank Central Asia Tbk.",
+            "OpenPrice": 6400.0,
+            "High": 6550.0,
+            "Low": 6275.0,
+            "Close": 6275.0,
+            "Volume": 467494300.0,
+            "Value": 2990187572500.0,
+            "Frequency": 80572.0,
+            "ForeignBuy": 342974000.0,
+            "ForeignSell": 284625300.0,
+        },
+        {
+            "No": 2,
+            "IDStockSummary": 4033592,
+            "Date": "2024-01-15T00:00:00",
+            "StockCode": "TLKM",
+            "StockName": "Telkom Indonesia Tbk.",
+            "OpenPrice": 2950.0,
+            "High": 2980.0,
+            "Low": 2940.0,
+            "Close": 2960.0,
+            "Volume": 200799700.0,
+            "Value": 598186139000.0,
+            "Frequency": 12000.0,
+            "ForeignBuy": 141521100.0,
+            "ForeignSell": 151041100.0,
+        },
+        {
+            "No": 3,
+            "IDStockSummary": 4033593,
+            "Date": "2024-01-15T00:00:00",
+            "StockCode": "UNWD",
+            "StockName": "Unwatched Corp",
+            "OpenPrice": 100.0,
+            "High": 110.0,
+            "Low": 90.0,
+            "Close": 100.0,
+            "Volume": 1000.0,
+            "Value": 100000.0,
+            "Frequency": 1.0,
+            "ForeignBuy": 0.0,
+            "ForeignSell": 0.0,
+        },
+    ],
+}
+
+
+@pytest.fixture()
+def stock_summary_json() -> dict:
+    return STOCK_SUMMARY_JSON
 
 
 # ── IDX announcement list fixture ─────────────────────────────────────────────

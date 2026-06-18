@@ -132,13 +132,8 @@ class TestDisclosureIngesterIntegration:
     def test_skips_duplicate_pdf(self, e013_pdf_bytes):
         """If a PDF is already in the DB, _process_pdf returns False."""
         from idx_whale.ingestion.disclosures import DisclosureIngester
-        from idx_whale.config import TickerConfig
 
-        tc = TickerConfig(
-            ticker="BBCA", name="BCA", baseline_days=20,
-            min_streak=3, disclosure_source="idx_central"
-        )
-        ingester = DisclosureIngester(tc)
+        ingester = DisclosureIngester()
 
         with (
             patch("idx_whale.ingestion.disclosures.polite_get_bytes", return_value=e013_pdf_bytes),
@@ -152,13 +147,8 @@ class TestDisclosureIngesterIntegration:
     def test_processes_new_pdf(self, e013_pdf_bytes, tmp_path):
         """A new PDF is saved and upserted."""
         from idx_whale.ingestion.disclosures import DisclosureIngester
-        from idx_whale.config import TickerConfig
 
-        tc = TickerConfig(
-            ticker="BBCA", name="BCA", baseline_days=20,
-            min_streak=3, disclosure_source="idx_central"
-        )
-        ingester = DisclosureIngester(tc)
+        ingester = DisclosureIngester()
 
         with (
             patch("idx_whale.ingestion.disclosures.polite_get_bytes", return_value=e013_pdf_bytes),
